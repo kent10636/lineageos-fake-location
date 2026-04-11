@@ -1,0 +1,78 @@
+From: FakeLocation v3 <fakelocation@local>
+Date: Sat, 11 Apr 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation v3: suppress cell location in Telephony
+
+PhoneInterfaceManager: suppress getCellLocation(), getCachedCellInfo(),
+getAllCellInfo(), and requestCellInfoUpdate() when the
+'fake_location_coords' Settings.Global key is non-empty.  This prevents
+apps from using cell-tower triangulation to derive the real location when
+FakeLocation is active.
+
+Signed-off-by: FakeLocation v3 <fakelocation@local>
+---
+
+diff --git a/src/com/android/phone/PhoneInterfaceManager.java b/src/com/android/phone/PhoneInterfaceManager.java
+index 43e8c8447..5c99d7ead 100644
+--- a/src/com/android/phone/PhoneInterfaceManager.java
++++ b/src/com/android/phone/PhoneInterfaceManager.java
+@@ -3254,6 +3254,13 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+         WorkSource workSource = getWorkSource(Binder.getCallingUid());
+         final long identity = Binder.clearCallingIdentity();
+         try {
++            // >>> FakeLocation: suppress cell location when fake is active
++            if (android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords") != null
++                    && !android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords").isEmpty()) {
++                android.util.Log.d("FakeLocation", "PhoneInterfaceManager: suppressing getCellLocation");
++                return null;
++            }
++            // <<< FakeLocation
+             if (DBG_LOC) log("getCellLocation: is active user");
+             int subId = SubscriptionManager.getDefaultDataSubscriptionId();
+             return (CellIdentity) sendRequest(CMD_GET_CELL_LOCATION, workSource, subId);
+@@ -3359,6 +3366,14 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+     }
+ 
+     private List<CellInfo> getCachedCellInfo() {
++        // >>> FakeLocation: suppress getCachedCellInfo when fake is active
++        if (android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords") != null
++                && !android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords").isEmpty()) {
++            android.util.Log.d("FakeLocation", "PhoneInterfaceManager: suppressing getCachedCellInfo");
++            return new java.util.ArrayList<>();
++        }
++        // <<< FakeLocation
++
+         List<CellInfo> cellInfos = new ArrayList<CellInfo>();
+         for (Phone phone : PhoneFactory.getPhones()) {
+             List<CellInfo> info = phone.getAllCellInfo();
+@@ -3402,6 +3417,14 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+             getDefaultPhone().getContext().getAttributionTag(),
+             "getAllCellInfo reporting cell info");
+ 
++
++        // >>> FakeLocation: suppress getAllCellInfo when fake is active
++        if (android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords") != null
++                && !android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords").isEmpty()) {
++            android.util.Log.d("FakeLocation", "PhoneInterfaceManager: suppressing getAllCellInfo");
++            return new java.util.ArrayList<>();
++        }
++        // <<< FakeLocation
+         final int targetSdk = TelephonyPermissions.getTargetSdk(mApp, callingPackage);
+         if (targetSdk >= android.os.Build.VERSION_CODES.Q) {
+             return getCachedCellInfo();
+@@ -3439,6 +3462,14 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
+ 
+     private void requestCellInfoUpdateInternal(int subId, ICellInfoCallback cb,
+             String callingPackage, String callingFeatureId, WorkSource workSource) {
++        // >>> FakeLocation: suppress requestCellInfoUpdate when fake is active
++        if (android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords") != null
++                && !android.provider.Settings.Global.getString(mApp.getContentResolver(), "fake_location_coords").isEmpty()) {
++            android.util.Log.d("FakeLocation", "PhoneInterfaceManager: suppressing requestCellInfoUpdate");
++            return;
++        }
++        // <<< FakeLocation
++
+         mApp.getSystemService(AppOpsManager.class)
+                 .checkPackage(Binder.getCallingUid(), callingPackage);
+ 
+--
+2.x.x

@@ -1,0 +1,948 @@
+From: FakeLocation v3 <fakelocation@local>
+Date: Sat, 11 Apr 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation v3: system-level GPS spoofing for LineageOS 23.2
+
+Adds a complete system-level fake location subsystem to LineageOS 23.2
+(Android 14 / frameworks/base).  All changes are guarded by the
+Settings.Global key 'fake_location_coords' so no build flag is needed.
+
+Changes in this patch:
+  * FakeLocationManager.java — singleton; reads coords from Settings.Global,
+    applies realistic jitter (2-5 m) and drift (≤2 m/10-20 s), generates
+    Location objects and matching $GPGGA/$GPRMC NMEA sentences.
+  * LocationManagerService — intercepts getLastLocation() to return fake.
+  * LocationProviderManager — intercepts onReportLocation() for all providers.
+  * GnssLocationProvider — periodic fake-GPS injection loop + replaces fixes
+    at handleReportLocation().
+  * GnssMeasurementsProvider — suppresses raw GNSS measurements when active.
+  * GnssNavigationMessageProvider — suppresses navigation messages when active.
+  * GnssNmeaProvider — replaces NMEA output with synthetic sentences.
+  * FakeLocationTile.java — QS tile (tap to toggle/set, long-press to edit).
+  * ic_fake_location.xml — vector icon for the QS tile.
+  * LineageModule.kt — DI bindings for FakeLocationTile.
+  * SystemUI/res/values/config.xml — adds fake_location to tiles stock list.
+  * SystemUI/res/values/strings.xml — Chinese UI strings.
+
+Activation:
+  adb shell settings put global fake_location_coords "39.9042,116.4074"
+  adb shell settings delete global fake_location_coords  # deactivate
+
+Signed-off-by: FakeLocation v3 <fakelocation@local>
+---
+
+diff --git a/packages/SystemUI/res/values/config.xml b/packages/SystemUI/res/values/config.xml
+index e0bc1ec0e01a..af2c620b0db1 100644
+--- a/packages/SystemUI/res/values/config.xml
++++ b/packages/SystemUI/res/values/config.xml
+@@ -120,7 +120,7 @@
+ 
+     <!-- Tiles native to System UI. Order should match "quick_settings_tiles_default" -->
+     <string name="quick_settings_tiles_stock" translatable="false">
+-        internet,wifi,cell,bt,flashlight,dnd,modes_dnd,alarm,airplane,nfc,controls,wallet,rotation,battery,cast,screenrecord,mictoggle,cameratoggle,location,hotspot,inversion,saver,dark,work,night,reverse,reduce_brightness,qr_code_scanner,onehanded,color_correction,dream,font_scaling,record_issue,hearing_devices,notes,desktopeffects,ambient_display,aod,caffeine,heads_up,powershare,profiles,reading_mode,sync,usb_tether,vpn
++        internet,wifi,cell,bt,flashlight,dnd,modes_dnd,alarm,airplane,nfc,controls,wallet,rotation,battery,cast,screenrecord,mictoggle,cameratoggle,location,hotspot,inversion,saver,dark,work,night,reverse,reduce_brightness,qr_code_scanner,onehanded,color_correction,dream,font_scaling,record_issue,hearing_devices,notes,desktopeffects,ambient_display,aod,caffeine,heads_up,powershare,profiles,reading_mode,sync,usb_tether,vpn,fake_location
+     </string>
+ 
+     <!-- The tiles to display in QuickSettings -->
+diff --git a/packages/SystemUI/res/values/strings.xml b/packages/SystemUI/res/values/strings.xml
+index 20075caa7c10..6a7e5c953349 100644
+--- a/packages/SystemUI/res/values/strings.xml
++++ b/packages/SystemUI/res/values/strings.xml
+@@ -4582,4 +4582,14 @@
+ 
+     <!-- Description for the Ambient Cue accessibility action label for expanding. [CHAR LIMIT=NONE] -->
+     <string name="ambient_cue_expand_action">expand</string>
++    <!-- FakeLocation QS Tile -->
++    <string name="quick_settings_fake_location_label">伪造位置</string>
++    <string name="quick_settings_fake_location_off">点击设置</string>
++    <string name="fake_location_dialog_title">设置伪造位置</string>
++    <string name="fake_location_input_hint">纬度, 经度（例：39.9042, 116.4074）</string>
++    <string name="fake_location_error_empty">请输入经纬度</string>
++    <string name="fake_location_error_format">格式错误，请输入：纬度,经度</string>
++    <string name="fake_location_error_number">请输入有效数字</string>
++    <string name="fake_location_error_lat">纬度范围：-90 ~ 90</string>
++    <string name="fake_location_error_lng">经度范围：-180 ~ 180</string>
+ </resources>
+diff --git a/packages/SystemUI/src/com/android/systemui/lineage/LineageModule.kt b/packages/SystemUI/src/com/android/systemui/lineage/LineageModule.kt
+index 5a0cb1013d88..1fa617ea08fa 100644
+--- a/packages/SystemUI/src/com/android/systemui/lineage/LineageModule.kt
++++ b/packages/SystemUI/src/com/android/systemui/lineage/LineageModule.kt
+@@ -29,6 +29,7 @@ import com.android.systemui.qs.tiles.ProfilesTile
+ import com.android.systemui.qs.tiles.ReadingModeTile
+ import com.android.systemui.qs.tiles.SyncTile
+ import com.android.systemui.qs.tiles.UsbTetherTile
++import com.android.systemui.qs.tiles.FakeLocationTile
+ import com.android.systemui.qs.tiles.VpnTile
+ import com.android.systemui.qs.tiles.base.shared.model.QSTileConfig
+ import com.android.systemui.qs.tiles.base.shared.model.QSTileUIConfig
+@@ -102,6 +103,12 @@ interface LineageModule {
+     @StringKey(VpnTile.TILE_SPEC)
+     fun bindVpnTile(vpnTile: VpnTile): QSTileImpl<*>
+ 
++    /** Inject FakeLocationTile into tileMap in QSModule */
++    @Binds
++    @IntoMap
++    @StringKey(FakeLocationTile.TILE_SPEC)
++    fun bindFakeLocationTile(fakeLocationTile: FakeLocationTile): QSTileImpl<*>
++
+     companion object {
+         const val AMBIENT_DISPLAY_TILE_SPEC = "ambient_display"
+         const val AOD_TILE_SPEC = "aod"
+@@ -113,6 +120,7 @@ interface LineageModule {
+         const val SYNC_TILE_SPEC = "sync"
+         const val USB_TETHER_TILE_SPEC = "usb_tether"
+         const val VPN_TILE_SPEC = "vpn"
++        const val FAKE_LOCATION_TILE_SPEC = "fake_location"
+ 
+         @Provides
+         @IntoMap
+@@ -263,5 +271,20 @@ interface LineageModule {
+                 instanceId = uiEventLogger.getNewInstanceId(),
+                 category = TileCategory.CONNECTIVITY,
+             )
++
++        @Provides
++        @IntoMap
++        @StringKey(FAKE_LOCATION_TILE_SPEC)
++        fun provideFakeLocationTileConfig(uiEventLogger: QsEventLogger): QSTileConfig =
++            QSTileConfig(
++                tileSpec = TileSpec.create(FAKE_LOCATION_TILE_SPEC),
++                uiConfig =
++                    QSTileUIConfig.Resource(
++                        iconRes = R.drawable.ic_fake_location,
++                        labelRes = R.string.quick_settings_fake_location_label
++                    ),
++                instanceId = uiEventLogger.getNewInstanceId(),
++                category = TileCategory.UTILITIES,
++            )
+     }
+ }
+diff --git a/services/core/java/com/android/server/location/LocationManagerService.java b/services/core/java/com/android/server/location/LocationManagerService.java
+index 03558ee94490..c904eb046d10 100644
+--- a/services/core/java/com/android/server/location/LocationManagerService.java
++++ b/services/core/java/com/android/server/location/LocationManagerService.java
+@@ -161,6 +161,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Objects;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import com.android.server.location.FakeLocationManager;
+ 
+ /**
+  * The service class that manages LocationProviders and issues location
+@@ -1090,6 +1091,13 @@ public class LocationManagerService extends ILocationManager.Stub implements
+             return null;
+         }
+ 
++        // >>> FakeLocation: return fake location if active
++        android.location.Location __fakeLocation = FakeLocationManager.getInstance(mContext).createFakeLocation(provider);
++        if (__fakeLocation != null) {
++            android.util.Log.d("FakeLocation", "LocationManagerService: returning fake location");
++            return __fakeLocation;
++        }
++        // <<< FakeLocation
+         return manager.getLastLocation(request, identity, permissionLevel);
+     }
+ 
+diff --git a/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java b/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java
+index 602f3823d192..fa59436f9fd8 100644
+--- a/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java
++++ b/services/core/java/com/android/server/location/gnss/GnssLocationProvider.java
+@@ -328,6 +328,27 @@ public class GnssLocationProvider extends AbstractLocationProvider implements
+ 
+     private final AlarmManager mAlarmManager;
+     private final AlarmManager.OnAlarmListener mWakeupListener = this::startNavigating;
++    // >>> FakeLocation: periodic fake GPS injection
++    private final Runnable mFakeLocationRunnable = new Runnable() {
++        @Override
++        public void run() {
++            com.android.server.location.FakeLocationManager __flm =
++                com.android.server.location.FakeLocationManager.getInstance(mContext);
++            if (!__flm.isFakeLocationActive()) return;
++            android.location.Location __fake = __flm.createFakeLocation("gps");
++            if (__fake != null) {
++                try {
++                    reportLocation(android.location.LocationResult.wrap(__fake).validate());
++                    android.util.Log.d("FakeLocation", "GnssLocationProvider: injected fake location");
++                } catch (Exception __e) {
++                    android.util.Log.w("FakeLocation", "fake inject failed: " + __e);
++                }
++            }
++            long __interval = Math.max(mFixInterval, 1000);
++            mHandler.postDelayed(mFakeLocationRunnable, __interval);
++        }
++    };
++    // <<< FakeLocation
+     private final AlarmManager.OnAlarmListener mTimeoutListener = this::hibernate;
+ 
+     private final AppOpsManager mAppOps;
+@@ -1031,6 +1052,14 @@ public class GnssLocationProvider extends AbstractLocationProvider implements
+     @Override
+     public void onSetRequest(ProviderRequest request) {
+         mProviderRequest = request;
++        // >>> FakeLocation: manage fake injection loop
++        mHandler.removeCallbacks(mFakeLocationRunnable);
++        if (request.isActive() && com.android.server.location.FakeLocationManager.isFakeActive()) {
++            long __interval = Math.max(request.getIntervalMillis(), 1000);
++            mHandler.postDelayed(mFakeLocationRunnable, __interval);
++            android.util.Log.d("FakeLocation", "GnssLocationProvider: fake loop started, interval=" + __interval);
++        }
++        // <<< FakeLocation
+         updateEnabled();
+         updateRequirements();
+     }
+@@ -1355,6 +1384,19 @@ public class GnssLocationProvider extends AbstractLocationProvider implements
+     }
+ 
+     private void handleReportLocation(boolean hasLatLong, Location location) {
++        // >>> FakeLocation: replace GPS fix at source
++        {
++            com.android.server.location.FakeLocationManager __flm =
++                com.android.server.location.FakeLocationManager.getInstance(mContext);
++            if (__flm.isFakeLocationActive()) {
++                Location __fake = __flm.createFakeLocation(location.getProvider());
++                if (__fake != null) {
++                    android.util.Log.w("FakeLocation", "GnssLocationProvider: replaced GPS fix");
++                    location = __fake;
++                }
++            }
++        }
++        // <<< FakeLocation
+         if (VERBOSE) Log.v(TAG, "reportLocation " + location.toString());
+ 
+         location.setExtras(mLocationExtras.getBundle());
+diff --git a/services/core/java/com/android/server/location/gnss/GnssMeasurementsProvider.java b/services/core/java/com/android/server/location/gnss/GnssMeasurementsProvider.java
+index 171fbb6f8a16..a09c61cb366d 100644
+--- a/services/core/java/com/android/server/location/gnss/GnssMeasurementsProvider.java
++++ b/services/core/java/com/android/server/location/gnss/GnssMeasurementsProvider.java
+@@ -37,6 +37,7 @@ import android.util.Log;
+ import com.android.internal.annotations.GuardedBy;
+ import com.android.server.location.gnss.GnssConfiguration.HalInterfaceVersion;
+ import com.android.server.location.gnss.hal.GnssNative;
++import com.android.server.location.FakeLocationManager;
+ import com.android.server.location.injector.AppOpsHelper;
+ import com.android.server.location.injector.Injector;
+ import com.android.server.location.injector.LocationUsageLogger;
+@@ -261,6 +262,12 @@ public final class GnssMeasurementsProvider extends
+ 
+     @Override
+     public void onReportMeasurements(GnssMeasurementsEvent event) {
++        // >>> FakeLocation: suppress GNSS measurements when fake is active
++        if (FakeLocationManager.isFakeActive()) {
++            android.util.Log.w("FakeLocation", "GnssMeasurements suppressed");
++            return;
++        }
++        // <<< FakeLocation
+         deliverToListeners(registration -> {
+             if (mAppOpsHelper.noteOpNoThrow(AppOpsManager.OP_FINE_LOCATION,
+                     registration.getIdentity())) {
+diff --git a/services/core/java/com/android/server/location/gnss/GnssNavigationMessageProvider.java b/services/core/java/com/android/server/location/gnss/GnssNavigationMessageProvider.java
+index 63134bb77ccb..6084130ea7de 100644
+--- a/services/core/java/com/android/server/location/gnss/GnssNavigationMessageProvider.java
++++ b/services/core/java/com/android/server/location/gnss/GnssNavigationMessageProvider.java
+@@ -26,6 +26,7 @@ import android.location.util.identity.CallerIdentity;
+ import android.util.Log;
+ 
+ import com.android.server.location.gnss.hal.GnssNative;
++import com.android.server.location.FakeLocationManager;
+ import com.android.server.location.injector.AppOpsHelper;
+ import com.android.server.location.injector.Injector;
+ 
+@@ -115,6 +116,12 @@ public class GnssNavigationMessageProvider extends
+ 
+     @Override
+     public void onReportNavigationMessage(GnssNavigationMessage event) {
++        // >>> FakeLocation: suppress GNSS navigation messages when fake is active
++        if (FakeLocationManager.isFakeActive()) {
++            android.util.Log.w("FakeLocation", "GnssNavigationMessage suppressed");
++            return;
++        }
++        // <<< FakeLocation
+         deliverToListeners(registration -> {
+             if (mAppOpsHelper.noteOpNoThrow(AppOpsManager.OP_FINE_LOCATION,
+                     registration.getIdentity())) {
+diff --git a/services/core/java/com/android/server/location/gnss/GnssNmeaProvider.java b/services/core/java/com/android/server/location/gnss/GnssNmeaProvider.java
+index d4e38b6a05db..8268bc8bb6fd 100644
+--- a/services/core/java/com/android/server/location/gnss/GnssNmeaProvider.java
++++ b/services/core/java/com/android/server/location/gnss/GnssNmeaProvider.java
+@@ -27,6 +27,7 @@ import android.util.Log;
+ 
+ import com.android.internal.listeners.ListenerExecutor;
+ import com.android.server.location.gnss.hal.GnssNative;
++import com.android.server.location.FakeLocationManager;
+ import com.android.server.location.injector.AppOpsHelper;
+ import com.android.server.location.injector.Injector;
+ 
+@@ -92,6 +93,35 @@ class GnssNmeaProvider extends GnssListenerMultiplexer<Void, IGnssNmeaListener,
+ 
+     @Override
+     public void onReportNmea(long timestamp) {
++        // >>> FakeLocation: replace NMEA with fake sentences
++        android.content.Context __flCtx = android.app.ActivityThread.currentApplication();
++        if (__flCtx != null) {
++            FakeLocationManager __flMgr = FakeLocationManager.getInstance(__flCtx);
++            if (__flMgr.isFakeLocationActive()) {
++                String[] __fakeNmea = __flMgr.createFakeNmeaSentences();
++                if (__fakeNmea != null) {
++                    for (final String __sentence : __fakeNmea) {
++                        deliverToListeners(
++                                new java.util.function.Function<GnssListenerRegistration,
++                                        com.android.internal.listeners.ListenerExecutor.ListenerOperation<IGnssNmeaListener>>() {
++                                    @Override
++                                    public com.android.internal.listeners.ListenerExecutor.ListenerOperation<IGnssNmeaListener> apply(
++                                            GnssListenerRegistration registration) {
++                                        if (mAppOpsHelper.noteOpNoThrow(android.app.AppOpsManager.OP_FINE_LOCATION,
++                                                registration.getIdentity())) {
++                                            return listener -> listener.onNmeaReceived(timestamp, __sentence);
++                                        } else {
++                                            return null;
++                                        }
++                                    }
++                                });
++                    }
++                    android.util.Log.d("FakeLocation", "GnssNmeaProvider: injected fake NMEA");
++                    return;
++                }
++            }
++        }
++        // <<< FakeLocation
+         deliverToListeners(
+                 new Function<GnssListenerRegistration,
+                         ListenerExecutor.ListenerOperation<IGnssNmeaListener>>() {
+diff --git a/services/core/java/com/android/server/location/provider/LocationProviderManager.java b/services/core/java/com/android/server/location/provider/LocationProviderManager.java
+index 1a40bd7ff2be..31189378c26e 100644
+--- a/services/core/java/com/android/server/location/provider/LocationProviderManager.java
++++ b/services/core/java/com/android/server/location/provider/LocationProviderManager.java
+@@ -141,6 +141,7 @@ import java.util.Collections;
+ import java.util.NoSuchElementException;
+ import java.util.Objects;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import com.android.server.location.FakeLocationManager;
+ import java.util.concurrent.Executor;
+ import java.util.function.Predicate;
+ 
+@@ -2649,6 +2650,17 @@ public class LocationProviderManager extends
+     @GuardedBy("mMultiplexerLock")
+     @Override
+     public void onReportLocation(LocationResult locationResult) {
++        android.util.Log.w("FakeLocationDbg", "onReportLocation provider=" + mName + " active=" + FakeLocationManager.getInstance(mContext).isFakeLocationActive());
++        // >>> FakeLocation: replace location with fake if active
++        {
++            FakeLocationManager __flMgr = FakeLocationManager.getInstance(mContext);
++            android.location.Location __fake = __flMgr.createFakeLocation(mName);
++            if (__fake != null) {
++                locationResult = android.location.LocationResult.wrap(__fake);
++                android.util.Log.d("FakeLocation", "LocationProviderManager: injecting fake location for " + mName);
++            }
++        }
++        // <<< FakeLocation
+         LocationResult processed;
+         if (mPassiveManager != null) {
+             processed = processReportedLocation(locationResult);
+diff --git a/services/core/java/com/android/server/location/FakeLocationManager.java b/services/core/java/com/android/server/location/FakeLocationManager.java
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/services/core/java/com/android/server/location/FakeLocationManager.java
+@@ -0,0 +1,370 @@
++/*
++ * Copyright (C) 2024 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.server.location;
++
++import android.content.Context;
++import android.database.ContentObserver;
++import android.location.Location;
++import android.location.LocationManager;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.SystemClock;
++import android.provider.Settings;
++import android.util.Log;
++
++import java.util.Calendar;
++import java.util.Random;
++import java.util.TimeZone;
++
++/**
++ * FakeLocationManager — system-level location spoofing for LineageOS.
++ *
++ * Trigger: Settings.Global key "fake_location_coords" = "lat,lng"
++ *          e.g. "39.9042,116.4074"  → active
++ *          absent or empty          → inactive (passthrough)
++ *
++ * Survives reboot. No SELinux issues. Changed via QS tile or:
++ *   adb shell settings put global fake_location_coords "39.9042,116.4074"
++ *   adb shell settings delete global fake_location_coords
++ */
++public class FakeLocationManager {
++
++    private static final String TAG = "FakeLocationManager";
++    private static final boolean DEBUG = false;
++
++    private static final String SETTINGS_KEY = "fake_location_coords";
++
++    // Jitter: ±2–5m random offset per reading
++    private static final double METER_TO_DEG_LAT = 0.000009;
++    private static final double METER_TO_DEG_LNG = 0.000011;
++    private static final double OFFSET_MIN_METERS = 2.0;
++    private static final double OFFSET_MAX_METERS = 5.0;
++
++    // Drift: ≤2m per 10–20s, clamped to 10m total
++    private static final double DRIFT_MAX_METERS = 2.0;
++    private static final long DRIFT_INTERVAL_MIN_MS = 10_000;
++    private static final long DRIFT_INTERVAL_MAX_MS = 20_000;
++
++    // Reported accuracy: 5–12m
++    private static final float ACCURACY_MIN = 5.0f;
++    private static final float ACCURACY_MAX = 12.0f;
++
++    private static volatile FakeLocationManager sInstance;
++
++    private final Context mContext;
++    private final Random mRandom = new Random();
++    private final Object mLock = new Object();
++
++    // Intentionally never quit — singleton lives for process lifetime
++    private HandlerThread mObserverThread;
++
++    // Cache — all fields below must only be accessed under mLock
++    private boolean mCacheValid = false;
++    private boolean mFakeActive = false;
++    private double mBaseLat = 0.0;
++    private double mBaseLng = 0.0;
++
++    // Drift state
++    private double mDriftOffsetLat = 0.0;
++    private double mDriftOffsetLng = 0.0;
++    private long mLastDriftTime = 0;
++    private long mNextDriftInterval = 0;
++
++    private int mCallCount = 0;
++
++    // Last fake position — shared between createFakeLocation() and createFakeNmeaSentences()
++    private double mLastFakeLat = 0.0;
++    private double mLastFakeLng = 0.0;
++    private boolean mHasLastFakePos = false;
++
++    private FakeLocationManager(Context context) {
++        mContext = context.getApplicationContext();
++        mObserverThread = new HandlerThread("FakeLocationObserver");
++        mObserverThread.start();
++        mContext.getContentResolver().registerContentObserver(
++            Settings.Global.getUriFor(SETTINGS_KEY),
++            false,
++            new ContentObserver(new Handler(mObserverThread.getLooper())) {
++                @Override
++                public void onChange(boolean selfChange) {
++                    synchronized (mLock) {
++                        mCacheValid = false;
++                    }
++                    if (DEBUG) Log.d(TAG, "Settings changed, cache invalidated");
++                }
++            });
++        if (DEBUG) Log.d(TAG, "FakeLocationManager created, key=" + SETTINGS_KEY);
++    }
++
++
++    /**
++     * Context-free static helper for use in classes without a stored Context.
++     * Safe to call at any time; returns false if singleton not yet initialized.
++     */
++    public static boolean isFakeActive() {
++        FakeLocationManager inst = sInstance;
++        if (inst == null) return false;
++        return inst.isFakeLocationActive();
++    }
++
++    public static FakeLocationManager getInstance(Context context) {
++        if (sInstance == null) {
++            synchronized (FakeLocationManager.class) {
++                if (sInstance == null) {
++                    sInstance = new FakeLocationManager(context);
++                }
++            }
++        }
++        return sInstance;
++    }
++
++    /** Check if fake location is active. Uses ContentObserver-invalidated cache. */
++    public boolean isFakeLocationActive() {
++        synchronized (mLock) {
++            if (!mCacheValid) {
++                boolean wasActive = mFakeActive;
++                mFakeActive = readFromSettings();
++                mCacheValid = true;
++                if (mFakeActive != wasActive) {
++                    Log.i(TAG, "State changed: active=" + mFakeActive);
++                }
++            }
++            return mFakeActive;
++        }
++    }
++
++    /** Create a fake Location object for the given provider. */
++    public Location createFakeLocation(String provider) {
++        if (!isFakeLocationActive()) return null;
++
++        synchronized (mLock) {
++            updateDrift();
++
++            double offsetMeters = OFFSET_MIN_METERS
++                    + mRandom.nextDouble() * (OFFSET_MAX_METERS - OFFSET_MIN_METERS);
++            double offsetAngle = mRandom.nextDouble() * 2.0 * Math.PI;
++            double lat = mBaseLat + mDriftOffsetLat
++                    + Math.cos(offsetAngle) * offsetMeters * METER_TO_DEG_LAT;
++            double lng = mBaseLng + mDriftOffsetLng
++                    + Math.sin(offsetAngle) * offsetMeters * METER_TO_DEG_LNG;
++            mLastFakeLat = lat;
++            mLastFakeLng = lng;
++            mHasLastFakePos = true;
++
++            Location location = new Location(
++                    provider != null ? provider : LocationManager.GPS_PROVIDER);
++            location.setLatitude(lat);
++            location.setLongitude(lng);
++            location.setAltitude(0.0);
++            location.setAccuracy(ACCURACY_MIN + mRandom.nextFloat() * (ACCURACY_MAX - ACCURACY_MIN));
++            location.setSpeed(0.0f);
++            location.setBearing(0.0f);
++            location.setTime(System.currentTimeMillis());
++            location.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
++
++            Bundle extras = new Bundle();
++            extras.putInt("satellites", 8 + mRandom.nextInt(6));
++            location.setExtras(extras);
++
++            mCallCount++;
++            if (DEBUG && (mCallCount % 50 == 1)) {
++                Log.d(TAG, "createFakeLocation #" + mCallCount
++                        + " provider=" + provider + " lat=" + lat + " lng=" + lng);
++            }
++            return location;
++        }
++    }
++
++    /** Replace coordinates in an existing Location with fake ones. */
++    public Location applyFakeLocation(Location original) {
++        if (original == null || !isFakeLocationActive()) return original;
++
++        Location fake = createFakeLocation(original.getProvider());
++        if (fake == null) return original;
++
++        original.setLatitude(fake.getLatitude());
++        original.setLongitude(fake.getLongitude());
++        original.setAltitude(0.0);
++        original.setAccuracy(fake.getAccuracy());
++        original.setSpeed(0.0f);
++        original.setBearing(0.0f);
++        original.setTime(System.currentTimeMillis());
++        original.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
++
++        Bundle extras = original.getExtras();
++        if (extras == null) extras = new Bundle();
++        extras.putInt("satellites", 8 + mRandom.nextInt(6));
++        extras.remove("mockProvider");
++        original.setExtras(extras);
++        return original;
++    }
++
++    /**
++     * Generate fake NMEA sentences ($GPGGA + $GPRMC).
++     * Coordinates are consistent with createFakeLocation() (same drift snapshot).
++     * Returns null if fake is not active.
++     */
++    public String[] createFakeNmeaSentences() {
++        if (!isFakeLocationActive()) return null;
++
++        synchronized (mLock) {
++            // Use last position from createFakeLocation() for consistency.
++            // If no position has been computed yet, fall back to base+drift.
++            double lat, lng;
++            if (mHasLastFakePos) {
++                lat = mLastFakeLat;
++                lng = mLastFakeLng;
++            } else {
++                updateDrift();
++                lat = mBaseLat + mDriftOffsetLat;
++                lng = mBaseLng + mDriftOffsetLng;
++                mLastFakeLat = lat;
++                mLastFakeLng = lng;
++                mHasLastFakePos = true;
++            }
++
++            String nmeaLat = toNmeaLat(lat);
++            String latDir  = lat >= 0 ? "N" : "S";
++            String nmeaLng = toNmeaLng(lng);
++            String lngDir  = lng >= 0 ? "E" : "W";
++
++            Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
++            String time = String.format(java.util.Locale.US, "%02d%02d%02d.00",
++                    cal.get(Calendar.HOUR_OF_DAY),
++                    cal.get(Calendar.MINUTE),
++                    cal.get(Calendar.SECOND));
++            String date = String.format(java.util.Locale.US, "%02d%02d%02d",
++                    cal.get(Calendar.DAY_OF_MONTH),
++                    cal.get(Calendar.MONTH) + 1,
++                    cal.get(Calendar.YEAR) % 100);
++
++            int sats = 8 + mRandom.nextInt(6);
++
++            String ggaBody = String.format(java.util.Locale.US,
++                    "GPGGA,%s,%s,%s,%s,%s,1,%02d,1.2,0.0,M,0.0,M,,",
++                    time, nmeaLat, latDir, nmeaLng, lngDir, sats);
++            String rmcBody = String.format(java.util.Locale.US,
++                    "GPRMC,%s,A,%s,%s,%s,%s,0.0,0.0,%s,,,A",
++                    time, nmeaLat, latDir, nmeaLng, lngDir, date);
++
++            String gga = "$" + ggaBody + "*" + nmeaChecksum(ggaBody);
++            String rmc = "$" + rmcBody + "*" + nmeaChecksum(rmcBody);
++
++            if (DEBUG) Log.d(TAG, "createFakeNmeaSentences: " + gga);
++            return new String[]{gga, rmc};
++        }
++    }
++
++    // ——— Private helpers ———
++
++    private boolean readFromSettings() {
++        String coords = Settings.Global.getString(
++                mContext.getContentResolver(), SETTINGS_KEY);
++
++        if (coords == null || coords.trim().isEmpty()) {
++            if (mFakeActive) Log.i(TAG, "Deactivated via Settings");
++            return false;
++        }
++
++        String[] parts = coords.trim().split(",");
++        if (parts.length < 2) {
++            Log.w(TAG, "Invalid format in Settings: " + coords);
++            return false;
++        }
++
++        try {
++            double lat = Double.parseDouble(parts[0].trim());
++            double lng = Double.parseDouble(parts[1].trim());
++
++            if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
++                Log.w(TAG, "Out of range: lat=" + lat + " lng=" + lng);
++                return false;
++            }
++
++            if (mBaseLat != lat || mBaseLng != lng) {
++                mBaseLat = lat;
++                mBaseLng = lng;
++                mDriftOffsetLat = 0.0;
++                mDriftOffsetLng = 0.0;
++                mLastDriftTime = SystemClock.elapsedRealtime();
++                mNextDriftInterval = randomDriftInterval();
++                Log.i(TAG, "Coordinates updated: " + lat + "," + lng);
++            }
++
++            if (!mFakeActive) Log.i(TAG, "*** ACTIVATED *** -> " + lat + "," + lng);
++            return true;
++
++        } catch (NumberFormatException e) {
++            Log.w(TAG, "Parse error in Settings: " + coords);
++            return false;
++        }
++    }
++
++    private void updateDrift() {
++        long now = SystemClock.elapsedRealtime();
++        if (mLastDriftTime == 0) {
++            mLastDriftTime = now;
++            mNextDriftInterval = randomDriftInterval();
++            return;
++        }
++        if (now - mLastDriftTime >= mNextDriftInterval) {
++            double driftMeters = mRandom.nextDouble() * DRIFT_MAX_METERS;
++            double driftAngle  = mRandom.nextDouble() * 2.0 * Math.PI;
++            mDriftOffsetLat += Math.cos(driftAngle) * driftMeters * METER_TO_DEG_LAT;
++            mDriftOffsetLng += Math.sin(driftAngle) * driftMeters * METER_TO_DEG_LNG;
++
++            double totalDrift = Math.sqrt(
++                    Math.pow(mDriftOffsetLat / METER_TO_DEG_LAT, 2)
++                    + Math.pow(mDriftOffsetLng / METER_TO_DEG_LNG, 2));
++            if (totalDrift > 10.0) {
++                double scale = 10.0 / totalDrift;
++                mDriftOffsetLat *= scale;
++                mDriftOffsetLng *= scale;
++            }
++            mLastDriftTime = now;
++            mNextDriftInterval = randomDriftInterval();
++        }
++    }
++
++    private long randomDriftInterval() {
++        return DRIFT_INTERVAL_MIN_MS
++                + (long)(mRandom.nextDouble() * (DRIFT_INTERVAL_MAX_MS - DRIFT_INTERVAL_MIN_MS));
++    }
++
++    private static String toNmeaLat(double decimalDegrees) {
++        double absDeg = Math.abs(decimalDegrees);
++        int degrees = (int) absDeg;
++        double minutes = (absDeg - degrees) * 60.0;
++        return String.format(java.util.Locale.US, "%02d%07.4f", degrees, minutes);
++    }
++
++    private static String toNmeaLng(double decimalDegrees) {
++        double absDeg = Math.abs(decimalDegrees);
++        int degrees = (int) absDeg;
++        double minutes = (absDeg - degrees) * 60.0;
++        return String.format(java.util.Locale.US, "%03d%07.4f", degrees, minutes);
++    }
++
++    private static String nmeaChecksum(String body) {
++        int cs = 0;
++        for (char c : body.toCharArray()) {
++            cs ^= (byte) c;
++        }
++        return String.format(java.util.Locale.US, "%02X", cs);
++    }
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/tiles/FakeLocationTile.java b/packages/SystemUI/src/com/android/systemui/qs/tiles/FakeLocationTile.java
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/packages/SystemUI/src/com/android/systemui/qs/tiles/FakeLocationTile.java
+@@ -0,0 +1,204 @@
++/*
++ * Copyright (C) 2024 LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.systemui.qs.tiles;
++
++import android.app.AlertDialog;
++import android.content.DialogInterface;
++import android.content.Intent;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.Settings;
++import android.service.quicksettings.Tile;
++import android.text.TextUtils;
++import android.view.WindowManager;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++
++import androidx.annotation.Nullable;
++
++import com.android.internal.logging.MetricsLogger;
++import com.android.internal.logging.nano.MetricsProto.MetricsEvent;
++import com.android.systemui.animation.Expandable;
++import com.android.systemui.dagger.qualifiers.Background;
++import com.android.systemui.dagger.qualifiers.Main;
++import com.android.systemui.plugins.ActivityStarter;
++import com.android.systemui.plugins.FalsingManager;
++import com.android.systemui.plugins.qs.QSTile.BooleanState;
++import com.android.systemui.plugins.statusbar.StatusBarStateController;
++import com.android.systemui.qs.QSHost;
++import com.android.systemui.qs.QsEventLogger;
++import com.android.systemui.qs.logging.QSLogger;
++import com.android.systemui.qs.tileimpl.QSTileImpl;
++import com.android.systemui.res.R;
++
++import javax.inject.Inject;
++
++/**
++ * Quick Settings tile for FakeLocation - allows setting spoofed GPS coordinates.
++ */
++public class FakeLocationTile extends QSTileImpl<BooleanState> {
++
++    public static final String TILE_SPEC = "fake_location";
++
++    private static final String FAKE_LOCATION_COORDS_KEY = "fake_location_coords";
++
++    @Inject
++    public FakeLocationTile(
++            QSHost host,
++            QsEventLogger uiEventLogger,
++            @Background Looper backgroundLooper,
++            @Main Handler mainHandler,
++            FalsingManager falsingManager,
++            MetricsLogger metricsLogger,
++            StatusBarStateController statusBarStateController,
++            ActivityStarter activityStarter,
++            QSLogger qsLogger
++    ) {
++        super(host, uiEventLogger, backgroundLooper, mainHandler, falsingManager, metricsLogger,
++                statusBarStateController, activityStarter, qsLogger);
++    }
++
++    @Override
++    public BooleanState newTileState() {
++        return new BooleanState();
++    }
++
++    @Override
++    public void handleClick(@Nullable Expandable expandable) {
++        if (mState.value) {
++            // Active: clear coords to deactivate
++            Settings.Global.putString(mContext.getContentResolver(),
++                    FAKE_LOCATION_COORDS_KEY, null);
++            refreshState();
++        } else {
++            // Inactive: show dialog to set coords
++            showCoordsDialog();
++        }
++    }
++
++    @Override
++    protected void handleLongClick(@Nullable Expandable expandable) {
++        // Always show dialog to set or modify coords
++        showCoordsDialog();
++    }
++
++    @Override
++    protected void handleUpdateState(BooleanState state, Object arg) {
++        String coords = Settings.Global.getString(mContext.getContentResolver(),
++                FAKE_LOCATION_COORDS_KEY);
++        boolean active = !TextUtils.isEmpty(coords);
++        state.value = active;
++        state.label = mContext.getString(R.string.quick_settings_fake_location_label);
++        state.icon = maybeLoadResourceIcon(R.drawable.ic_fake_location);
++        if (active) {
++            state.state = Tile.STATE_ACTIVE;
++            state.secondaryLabel = coords;
++        } else {
++            state.state = Tile.STATE_INACTIVE;
++            state.secondaryLabel = mContext.getString(R.string.quick_settings_fake_location_off);
++        }
++        state.contentDescription = state.label;
++    }
++
++    @Override
++    public int getMetricsCategory() {
++        return MetricsEvent.VIEW_UNKNOWN;
++    }
++
++    @Override
++    public Intent getLongClickIntent() {
++        return null;
++    }
++
++    @Override
++    public CharSequence getTileLabel() {
++        return mContext.getString(R.string.quick_settings_fake_location_label);
++    }
++
++    private void showCoordsDialog() {
++        mUiHandler.post(() -> {
++            final EditText editText = new EditText(mContext);
++            editText.setHint(mContext.getString(R.string.fake_location_input_hint));
++            String current = Settings.Global.getString(mContext.getContentResolver(),
++                    FAKE_LOCATION_COORDS_KEY);
++            if (!TextUtils.isEmpty(current)) {
++                editText.setText(current);
++            }
++
++            LinearLayout layout = new LinearLayout(mContext);
++            layout.setPadding(48, 24, 48, 24);
++            layout.addView(editText);
++
++            AlertDialog dialog = new AlertDialog.Builder(mContext)
++                    .setTitle(mContext.getString(R.string.fake_location_dialog_title))
++                    .setView(layout)
++                    .setPositiveButton(android.R.string.ok, null)
++                    .setNegativeButton(android.R.string.cancel, null)
++                    .create();
++
++            dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_STATUS_BAR_ADDITIONAL);
++            dialog.show();
++
++            // Override positive button to allow inline validation
++            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
++                String input = editText.getText().toString().trim();
++                String error = validateCoordsRaw(input);
++                if (error != null) {
++                    String msg = getErrorMessage(error);
++                    editText.setError(msg);
++                } else {
++                    Settings.Global.putString(mContext.getContentResolver(),
++                            FAKE_LOCATION_COORDS_KEY, input);
++                    refreshState();
++                    dialog.dismiss();
++                }
++            });
++        });
++    }
++
++    private String getErrorMessage(String errorCode) {
++        switch (errorCode) {
++            case "empty":
++                return mContext.getString(R.string.fake_location_error_empty);
++            case "format":
++                return mContext.getString(R.string.fake_location_error_format);
++            case "number":
++                return mContext.getString(R.string.fake_location_error_number);
++            case "lat":
++                return mContext.getString(R.string.fake_location_error_lat);
++            case "lng":
++                return mContext.getString(R.string.fake_location_error_lng);
++            default:
++                return errorCode;
++        }
++    }
++
++    @Nullable
++    static String validateCoordsRaw(String input) {
++        if (TextUtils.isEmpty(input)) return "empty";
++        String[] parts = input.split(",");
++        if (parts.length != 2) return "format";
++        double lat, lng;
++        try { lat = Double.parseDouble(parts[0].trim()); }
++        catch (NumberFormatException e) { return "number"; }
++        try { lng = Double.parseDouble(parts[1].trim()); }
++        catch (NumberFormatException e) { return "number"; }
++        if (lat < -90.0 || lat > 90.0) return "lat";
++        if (lng < -180.0 || lng > 180.0) return "lng";
++        return null;
++    }
++}
+diff --git a/packages/SystemUI/res/drawable/ic_fake_location.xml b/packages/SystemUI/res/drawable/ic_fake_location.xml
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/packages/SystemUI/res/drawable/ic_fake_location.xml
+@@ -0,0 +1,15 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++  <!-- Location pin -->
++  <path
++      android:fillColor="@android:color/white"
++      android:pathData="M12,2C8.13,2 5,5.13 5,9c0,5.25 7,13 7,13s7,-7.75 7,-13c0,-3.87 -3.13,-7 -7,-7zM12,11.5c-1.38,0 -2.5,-1.12 -2.5,-2.5s1.12,-2.5 2.5,-2.5 2.5,1.12 2.5,2.5 -1.12,2.5 -2.5,2.5z"/>
++  <!-- Small cross overlay indicating spoofed -->
++  <path
++      android:fillColor="@android:color/white"
++      android:pathData="M19,6.41L17.59,5 15,7.59 12.41,5 11,6.41 13.59,9 11,11.59 12.41,13 15,10.41 17.59,13 19,11.59 16.41,9z"
++      android:alpha="0.8"/>
++</vector>
+--
+2.x.x

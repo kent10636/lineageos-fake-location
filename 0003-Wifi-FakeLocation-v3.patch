@@ -1,0 +1,32 @@
+From: FakeLocation v3 <fakelocation@local>
+Date: Sat, 11 Apr 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation v3: suppress Wi-Fi scan results for location
+
+WifiServiceImpl: return an empty scan-result list when the
+'fake_location_coords' Settings.Global key is non-empty.  This prevents
+apps from using Wi-Fi-based positioning (WPS) to bypass the fake GPS
+coordinates.
+
+Signed-off-by: FakeLocation v3 <fakelocation@local>
+---
+
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index 47bdb7c847..ab0aed501e 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -5317,6 +5317,13 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             List<ScanResult> scanResults = mWifiThreadRunner.call(
+                     mScanRequestProxy::getScanResults, Collections.emptyList(),
+                     TAG + "#getScanResults");
++            // >>> FakeLocation: suppress scan results when fake is active
++            if (android.provider.Settings.Global.getString(mContext.getContentResolver(), "fake_location_coords") != null
++                    && !android.provider.Settings.Global.getString(mContext.getContentResolver(), "fake_location_coords").isEmpty()) {
++                android.util.Log.d("FakeLocation", "WifiServiceImpl: suppressing scan results");
++                scanResults = Collections.emptyList();
++            }
++            // <<< FakeLocation
+             if (scanResults.size() > 200) {
+                 Log.i(TAG, "too many scan results, may break binder transaction");
+             }
+--
+2.x.x
