@@ -71,16 +71,23 @@ FakeLocationManager (singleton, system_server)
 |------|------|--------|
 | `service/java/com/android/server/wifi/WifiServiceImpl.java` | Modified | Suppresses Wi-Fi scan results returned to apps |
 
+### Repository: `packages/modules/Connectivity`
+
+| File | Type | Change |
+|------|------|--------|
+| `service/src/com/android/server/ConnectivityService.java` | Modified | Redacts `WifiInfo` fields (BSSID, SSID, MAC) in `NetworkCapabilities` when fake is active |
+
 ---
 
 ## Patches
 
-Three patch files are provided, one per git repository:
+Four patch files are provided, one per git repository:
 
 ```
 0001-frameworks-base-FakeLocation-v3.patch     # frameworks/base
 0002-Telephony-FakeLocation-v3.patch           # packages/services/Telephony
 0003-Wifi-FakeLocation-v3.patch                # packages/modules/Wifi
+0004-Connectivity-FakeLocation-v3.patch        # packages/modules/Connectivity
 ```
 
 ---
@@ -111,6 +118,11 @@ cd $ANDROID_BUILD_TOP
 # Wifi
 cd packages/modules/Wifi
 git apply /path/to/0003-Wifi-FakeLocation-v3.patch
+cd $ANDROID_BUILD_TOP
+
+# Connectivity
+cd packages/modules/Connectivity
+git apply /path/to/0004-Connectivity-FakeLocation-v3.patch
 cd $ANDROID_BUILD_TOP
 ```
 

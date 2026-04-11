@@ -1,0 +1,43 @@
+From: FakeLocation v3 <fakelocation@local>
+Date: Sat, 12 Apr 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation v3: sanitize WifiInfo in ConnectivityService
+
+When fake_location_coords is set in Settings.Global, redact the WifiInfo
+(BSSID, SSID, MAC address) from NetworkCapabilities before it is delivered
+to apps. This prevents apps from using Wi-Fi AP identity to reverse-lookup
+the real physical location via cloud positioning services.
+
+Signed-off-by: FakeLocation v3 <fakelocation@local>
+---
+ service/src/com/android/server/ConnectivityService.java | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/service/src/com/android/server/ConnectivityService.java b/service/src/com/android/server/ConnectivityService.java
+index 3418af4672..3980547a1c 100644
+--- a/service/src/com/android/server/ConnectivityService.java
++++ b/service/src/com/android/server/ConnectivityService.java
+@@ -3696,6 +3696,24 @@ public class ConnectivityService extends IConnectivityManager.Stub
+                 includeLocationSensitiveInfo);
+         final NetworkCapabilities newNc = new NetworkCapabilities(nc, redactions);
+
++        // >>> FakeLocation: sanitize WifiInfo BSSID/SSID when fake is active
++        if (newNc != null) {
++            String __flCoords = android.provider.Settings.Global.getString(
++                mContext.getContentResolver(), "fake_location_coords");
++            if (__flCoords != null && !__flCoords.isEmpty()) {
++                android.net.TransportInfo __ti = newNc.getTransportInfo();
++                if (__ti instanceof android.net.wifi.WifiInfo) {
++                    android.net.wifi.WifiInfo __sanitized =
++                        ((android.net.wifi.WifiInfo) __ti).makeCopy(
++                            android.net.NetworkCapabilities.REDACT_FOR_ACCESS_FINE_LOCATION
++                            | android.net.NetworkCapabilities.REDACT_FOR_LOCAL_MAC_ADDRESS);
++                    newNc.setTransportInfo(__sanitized);
++                    android.util.Log.d("FakeLocation", "ConnectivityService: WifiInfo sanitized");
++                }
++            }
++        }
++        // <<< FakeLocation
++
+         // Note : here it would be nice to check ACCESS_NETWORK_STATE and return null, but
+         // this would be expensive (one more permission check every time any NC callback is
+         // sent) and possibly dangerous : apps normally can't lose ACCESS_NETWORK_STATE, if

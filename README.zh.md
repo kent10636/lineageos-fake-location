@@ -71,16 +71,23 @@ FakeLocationManager（单例，运行于 system_server）
 |------|------|---------|
 | `service/java/com/android/server/wifi/WifiServiceImpl.java` | 修改 | 激活时向 App 返回空 Wi-Fi 扫描结果，阻止 AP 指纹上报 |
 
+### 仓库：`packages/modules/Connectivity`
+
+| 文件 | 类型 | 修改内容 |
+|------|------|---------|
+| `service/src/com/android/server/ConnectivityService.java` | 修改 | 激活时抹除 `NetworkCapabilities` 中的 `WifiInfo` 字段（BSSID、SSID、MAC 地址），阻止 App 通过 Wi-Fi AP 身份反查真实位置 |
+
 ---
 
 ## Patch 文件
 
-本仓库提供三份 patch，分别对应三个 git 仓库：
+本仓库提供四份 patch，分别对应四个 git 仓库：
 
 ```
 0001-frameworks-base-FakeLocation-v3.patch     # frameworks/base（含新增文件）
 0002-Telephony-FakeLocation-v3.patch           # packages/services/Telephony
 0003-Wifi-FakeLocation-v3.patch                # packages/modules/Wifi
+0004-Connectivity-FakeLocation-v3.patch        # packages/modules/Connectivity
 ```
 
 ---
@@ -111,6 +118,11 @@ cd $ANDROID_BUILD_TOP
 # Wifi
 cd packages/modules/Wifi
 git apply /path/to/0003-Wifi-FakeLocation-v3.patch
+cd $ANDROID_BUILD_TOP
+
+# Connectivity
+cd packages/modules/Connectivity
+git apply /path/to/0004-Connectivity-FakeLocation-v3.patch
 cd $ANDROID_BUILD_TOP
 ```
 
@@ -230,7 +242,7 @@ public static boolean isFakeActive() {
 | GNSS 导航电文 | `GnssNavigationMessageProvider` 补丁 | 星历数据 |
 | 基站扫描 | `PhoneInterfaceManager` 补丁 | **根本原因**：百度云 LBS 定位 |
 | Wi-Fi AP 扫描 | `WifiServiceImpl` 补丁 | BSSID/信号指纹 |
-| Wi-Fi BSSID（网络能力） | `ConnectivityService` 补丁 | NetworkCapabilities 中的 WifiInfo |
+| Wi-Fi BSSID（网络能力） | `ConnectivityService` 补丁（packages/modules/Connectivity） | NetworkCapabilities 中的 WifiInfo |
 
 ---
 
