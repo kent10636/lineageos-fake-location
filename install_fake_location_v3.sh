@@ -358,12 +358,14 @@ content = content.replace(
     1
 )
 
-# startScan: early return
+# startScan: return false so callers see "scan unavailable" rather than
+# "scan succeeded but 0 results" — the latter trips Baidu LBS SDK's
+# anomaly detection and causes it to reject the GPS fix entirely.
 inject2 = '''
-        // >>> FakeLocation v3: suppress WiFi startScan
+        // >>> FakeLocation v3: suppress WiFi startScan (return false, not true)
         if (%s) {
-            android.util.Log.d("FakeLocation", "WiFi startScan suppressed");
-            return true;
+            android.util.Log.d("FakeLocation", "WiFi startScan suppressed (return false)");
+            return false;
         }
         // <<< FakeLocation v3
 ''' % check
