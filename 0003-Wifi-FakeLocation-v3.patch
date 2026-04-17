@@ -1,11 +1,22 @@
 From: FakeLocation v3 <fakelocation@local>
 Date: Sat, 11 Apr 2026 00:00:00 +0800
-Subject: [PATCH] FakeLocation v3: suppress Wi-Fi scan results for location
+Subject: [PATCH] FakeLocation v3: suppress Wi-Fi scan results / startScan for location
 
-WifiServiceImpl: return an empty scan-result list when the
-'fake_location_coords' Settings.Global key is non-empty.  This prevents
-apps from using Wi-Fi-based positioning (WPS) to bypass the fake GPS
-coordinates.
+WifiServiceImpl: when the 'fake_location_coords' Settings.Global key is
+non-empty, return an empty scan-result list AND make startScan() return
+false (scan unavailable) instead of true (scan queued).
+
+Rationale:
+  * getScanResults() empty alone is not enough.  Baidu LBS SDK embedded
+    in third-party apps treats "scan enabled + 0 APs returned" as a
+    mock-environment signal and refuses to emit a fix.
+  * startScan() must also claim failure so the stack looks like the
+    user-facing "Wi-Fi scanning off" state, which tolerant SDKs
+    gracefully degrade into (GPS-only mode).
+  * FakeLocationManager additionally toggles wifi_scan_always_enabled /
+    ble_scan_always_enabled to 0 on activation so the whole platform
+    reports "scanning disabled" consistently; this patch is a belt-and-
+    braces in case a caller reads WifiManager directly on a short path.
 
 Signed-off-by: FakeLocation v3 <fakelocation@local>
 ---
@@ -28,5 +39,21 @@ index 47bdb7c847..ab0aed501e 100644
              if (scanResults.size() > 200) {
                  Log.i(TAG, "too many scan results, may break binder transaction");
              }
+@@ -2096,6 +2103,14 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+      */
+     @Override
+     public boolean startScan(String packageName, String featureId) {
++        // >>> FakeLocation: when fake is active, report scan unavailable
++        // (return false), not "queued" (return true). A caller that sees
++        // true then waits for SCAN_RESULTS_AVAILABLE_ACTION forever.
++        if (android.provider.Settings.Global.getString(mContext.getContentResolver(), "fake_location_coords") != null
++                && !android.provider.Settings.Global.getString(mContext.getContentResolver(), "fake_location_coords").isEmpty()) {
++            android.util.Log.d("FakeLocation", "WifiServiceImpl: suppressing startScan (return false)");
++            return false;
++        }
++        // <<< FakeLocation
+         if (!mIsWifiServiceStarted) {
+             Log.e(TAG, "startScan not allowed before wifi service is started");
+             return false;
 --
 2.x.x

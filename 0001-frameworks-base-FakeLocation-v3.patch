@@ -342,7 +342,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/services/core/java/com/android/server/location/FakeLocationManager.java
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,440 @@
 +/*
 + * Copyright (C) 2024 The LineageOS Project
 + *
@@ -386,6 +386,14 @@ index 0000000..0000000
 + * Survives reboot. No SELinux issues. Changed via QS tile or:
 + *   adb shell settings put global fake_location_coords "39.9042,116.4074"
 + *   adb shell settings delete global fake_location_coords
++ *
++ * Side-effect on state change: while fake is active, this class forces
++ * Settings.Global.WIFI_SCAN_ALWAYS_AVAILABLE and BLE_SCAN_ALWAYS_AVAILABLE
++ * to 0 and saves their prior values; on deactivation the prior values are
++ * restored. This mirrors the user-facing "OS-level Wi-Fi/BT scanning off"
++ * state that tolerant third-party SDKs (e.g. Baidu LBS) degrade into
++ * cleanly, rather than the "scanning enabled but 0 APs" state that they
++ * flag as anomalous and refuse to emit a position for.
 + */
 +public class FakeLocationManager {
 +
@@ -393,6 +401,13 @@ index 0000000..0000000
 +    private static final boolean DEBUG = false;
 +
 +    private static final String SETTINGS_KEY = "fake_location_coords";
++
++    // Keys for Wi-Fi/BT scan-state save/restore (see class javadoc).
++    // These are in Settings.Global so state survives system_server restart.
++    private static final String SAVED_WIFI_SCAN_KEY = "fake_location_saved_wifi_scan";
++    private static final String SAVED_BLE_SCAN_KEY  = "fake_location_saved_ble_scan";
++    private static final String WIFI_SCAN_ALWAYS_KEY = "wifi_scan_always_enabled";
++    private static final String BLE_SCAN_ALWAYS_KEY  = "ble_scan_always_enabled";
 +
 +    // Jitter: ±2–5m random offset per reading
 +    private static final double METER_TO_DEG_LAT = 0.000009;
@@ -480,6 +495,9 @@ index 0000000..0000000
 +
 +    /** Check if fake location is active. Uses ContentObserver-invalidated cache. */
 +    public boolean isFakeLocationActive() {
++        boolean stateChangedToActive = false;
++        boolean stateChangedToInactive = false;
++        boolean currentState;
 +        synchronized (mLock) {
 +            if (!mCacheValid) {
 +                boolean wasActive = mFakeActive;
@@ -487,10 +505,20 @@ index 0000000..0000000
 +                mCacheValid = true;
 +                if (mFakeActive != wasActive) {
 +                    Log.i(TAG, "State changed: active=" + mFakeActive);
++                    stateChangedToActive = mFakeActive;
++                    stateChangedToInactive = !mFakeActive;
 +                }
 +            }
-+            return mFakeActive;
++            currentState = mFakeActive;
 +        }
++        // Toggle scan settings outside the lock — putInt() may block on binder
++        // into the settings provider and we must not hold mLock across that.
++        if (stateChangedToActive) {
++            saveAndDisableScanSettings();
++        } else if (stateChangedToInactive) {
++            restoreScanSettings();
++        }
++        return currentState;
 +    }
 +
 +    /** Create a fake Location object for the given provider. */
@@ -683,6 +711,48 @@ index 0000000..0000000
 +            }
 +            mLastDriftTime = now;
 +            mNextDriftInterval = randomDriftInterval();
++        }
++    }
++
++    /**
++     * Save current Wi-Fi / BLE "scan always available" flags into our own
++     * Settings.Global keys, then force both to 0. Mirrors the state the user
++     * would enter by manually turning off "Wi-Fi scanning" and "Bluetooth
++     * scanning" in system Settings → Location.
++     *
++     * Third-party SDKs (Baidu LBS in particular) treat "scanning enabled but
++     * 0 results" as an anomalous environment and refuse to produce a fix.
++     * With the flags at 0 they fall back cleanly to GPS-only mode.
++     */
++    private void saveAndDisableScanSettings() {
++        try {
++            android.content.ContentResolver cr = mContext.getContentResolver();
++            int wifi = Settings.Global.getInt(cr, WIFI_SCAN_ALWAYS_KEY, 1);
++            int ble  = Settings.Global.getInt(cr, BLE_SCAN_ALWAYS_KEY,  1);
++            Settings.Global.putInt(cr, SAVED_WIFI_SCAN_KEY, wifi);
++            Settings.Global.putInt(cr, SAVED_BLE_SCAN_KEY,  ble);
++            Settings.Global.putInt(cr, WIFI_SCAN_ALWAYS_KEY, 0);
++            Settings.Global.putInt(cr, BLE_SCAN_ALWAYS_KEY,  0);
++            Log.i(TAG, "Scan settings disabled (saved wifi=" + wifi + " ble=" + ble + ")");
++        } catch (Throwable t) {
++            Log.w(TAG, "Failed to disable scan settings", t);
++        }
++    }
++
++    /** Restore Wi-Fi / BLE scan flags from the saved snapshot, then clear it. */
++    private void restoreScanSettings() {
++        try {
++            android.content.ContentResolver cr = mContext.getContentResolver();
++            int wifi = Settings.Global.getInt(cr, SAVED_WIFI_SCAN_KEY, 1);
++            int ble  = Settings.Global.getInt(cr, SAVED_BLE_SCAN_KEY,  1);
++            Settings.Global.putInt(cr, WIFI_SCAN_ALWAYS_KEY, wifi);
++            Settings.Global.putInt(cr, BLE_SCAN_ALWAYS_KEY,  ble);
++            // Clear the saved-state keys so a future activation re-snapshots fresh.
++            Settings.Global.putString(cr, SAVED_WIFI_SCAN_KEY, null);
++            Settings.Global.putString(cr, SAVED_BLE_SCAN_KEY,  null);
++            Log.i(TAG, "Scan settings restored (wifi=" + wifi + " ble=" + ble + ")");
++        } catch (Throwable t) {
++            Log.w(TAG, "Failed to restore scan settings", t);
 +        }
 +    }
 +
