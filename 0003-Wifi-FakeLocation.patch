@@ -1,0 +1,52 @@
+From: FakeLocation <fakelocation@local>
+Date: Sat, 25 Jul 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation: suppress Wi-Fi scan / startScan (alioth)
+
+WifiServiceImpl: when 'fake_location_coords' is non-empty, return empty
+scan results and make startScan() return false so SDKs (e.g. Baidu LBS)
+degrade to GPS-only instead of treating "scan on + 0 APs" as mock.
+
+Signed-off-by: FakeLocation <fakelocation@local>
+---
+
+diff --git a/service/java/com/android/server/wifi/WifiServiceImpl.java b/service/java/com/android/server/wifi/WifiServiceImpl.java
+index 47bdb7c847..b3d678f434 100644
+--- a/service/java/com/android/server/wifi/WifiServiceImpl.java
++++ b/service/java/com/android/server/wifi/WifiServiceImpl.java
+@@ -1234,6 +1234,18 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+      */
+     @Override
+     public boolean startScan(String packageName, String featureId) {
++        // >>> FakeLocation: report scan unavailable when fake is active
++        // (return false), not "queued" (return true). Baidu LBS treats
++        // "scan enabled + 0 APs" as mock environment and rejects GPS fix.
++        if (android.provider.Settings.Global.getString(mContext.getContentResolver(),
++                "fake_location_coords") != null
++                && !android.provider.Settings.Global.getString(mContext.getContentResolver(),
++                "fake_location_coords").isEmpty()) {
++            android.util.Log.d("FakeLocation",
++                    "WifiServiceImpl: suppressing startScan (return false)");
++            return false;
++        }
++        // <<< FakeLocation
+         if (enforceChangePermission(packageName) != MODE_ALLOWED) {
+             return false;
+         }
+@@ -5317,6 +5329,15 @@ public class WifiServiceImpl extends IWifiManager.Stub {
+             List<ScanResult> scanResults = mWifiThreadRunner.call(
+                     mScanRequestProxy::getScanResults, Collections.emptyList(),
+                     TAG + "#getScanResults");
++            // >>> FakeLocation: suppress scan results when fake is active
++            if (android.provider.Settings.Global.getString(mContext.getContentResolver(),
++                    "fake_location_coords") != null
++                    && !android.provider.Settings.Global.getString(mContext.getContentResolver(),
++                    "fake_location_coords").isEmpty()) {
++                android.util.Log.d("FakeLocation", "WifiServiceImpl: suppressing scan results");
++                scanResults = Collections.emptyList();
++            }
++            // <<< FakeLocation
+             if (scanResults.size() > 200) {
+                 Log.i(TAG, "too many scan results, may break binder transaction");
+             }
+--
+2.53.0

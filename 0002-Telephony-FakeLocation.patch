@@ -1,18 +1,16 @@
-From: FakeLocation v3 <fakelocation@local>
-Date: Sat, 11 Apr 2026 00:00:00 +0800
-Subject: [PATCH] FakeLocation v3: suppress cell location in Telephony
+From: FakeLocation <fakelocation@local>
+Date: Sat, 25 Jul 2026 00:00:00 +0800
+Subject: [PATCH] FakeLocation: suppress cell location in Telephony (alioth)
 
 PhoneInterfaceManager: suppress getCellLocation(), getCachedCellInfo(),
-getAllCellInfo(), and requestCellInfoUpdate() when the
-'fake_location_coords' Settings.Global key is non-empty.  This prevents
-apps from using cell-tower triangulation to derive the real location when
-FakeLocation is active.
+getAllCellInfo(), and requestCellInfoUpdateInternal() when
+'fake_location_coords' Settings.Global is non-empty.
 
-Signed-off-by: FakeLocation v3 <fakelocation@local>
+Signed-off-by: FakeLocation <fakelocation@local>
 ---
 
 diff --git a/src/com/android/phone/PhoneInterfaceManager.java b/src/com/android/phone/PhoneInterfaceManager.java
-index 43e8c8447..5c99d7ead 100644
+index 63be1842e..9c97ee754 100644
 --- a/src/com/android/phone/PhoneInterfaceManager.java
 +++ b/src/com/android/phone/PhoneInterfaceManager.java
 @@ -3254,6 +3254,13 @@ public class PhoneInterfaceManager extends ITelephony.Stub {
@@ -75,4 +73,4 @@ index 43e8c8447..5c99d7ead 100644
                  .checkPackage(Binder.getCallingUid(), callingPackage);
  
 --
-2.x.x
+2.53.0
